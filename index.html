@@ -1,0 +1,1293 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Гидро-Песочница — 3D вода на Three.js</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;overflow:hidden;background:#0a0e14;font-family:'Segoe UI',Arial,sans-serif;}
+  #c{display:block;width:100vw;height:100vh;}
+  #overlay{position:fixed;inset:0;background:rgba(6,14,24,.86);backdrop-filter:blur(6px);
+    display:flex;align-items:center;justify-content:center;z-index:10;color:#dfeaf5;}
+  #panel{max-width:640px;padding:36px 44px;background:rgba(10,25,40,.75);
+    border:1px solid rgba(120,190,255,.25);border-radius:16px;box-shadow:0 0 60px rgba(40,120,220,.25);}
+  #panel h1{margin:0 0 6px;font-size:34px;letter-spacing:1px;color:#7fd0ff;text-shadow:0 0 18px rgba(80,180,255,.6);}
+  #panel .sub{color:#9fb8cc;margin:0 0 20px;font-size:14px;}
+  #panel table{border-collapse:collapse;font-size:15px;margin-bottom:18px;}
+  #panel td{padding:5px 12px 5px 0;color:#cfe2f2;}
+  #panel td.k{color:#7fd0ff;font-weight:600;white-space:nowrap;}
+  #panel .go{margin-top:8px;padding:12px 26px;font-size:17px;color:#06121f;background:linear-gradient(180deg,#8fd8ff,#3ea0e8);
+    border:0;border-radius:10px;cursor:pointer;font-weight:700;}
+  #panel .go:hover{filter:brightness(1.12);}
+  #hud{position:fixed;left:12px;top:12px;z-index:5;color:#cfe8ff;font-size:13px;line-height:1.5;
+    background:rgba(5,15,25,.45);padding:8px 12px;border-radius:8px;pointer-events:none;text-shadow:0 1px 2px #000;}
+  #cross{position:fixed;left:50%;top:50%;width:6px;height:6px;margin:-3px 0 0 -3px;border-radius:50%;
+    background:rgba(255,255,255,.85);box-shadow:0 0 4px #000;z-index:5;pointer-events:none;}
+  #tip{position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:5;color:#bfe2ff;
+    font-size:13px;background:rgba(5,15,25,.5);padding:6px 14px;border-radius:8px;pointer-events:none;}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="hud">
+  <div>FPS: <span id="fps">—</span></div>
+  <div>Частиц воды: <span id="pcount">0</span></div>
+  <div>Качество: <span id="qname">—</span></div>
+</div>
+<div id="cross"></div>
+<div id="tip">ЛКМ — лить воду &nbsp;•&nbsp; Q — взять объект &nbsp;•&nbsp; F — создать ёмкость &nbsp;•&nbsp; WASD — ходьба</div>
+
+<div id="overlay">
+  <div id="panel">
+    <h1>Гидро-Песочница</h1>
+    <p class="sub">Реалистичная SPH-вода: струи, брызги, лужи, ёмкости и перелив</p>
+    <table>
+      <tr><td class="k">Удерживать ЛКМ</td><td>струя воды из «крана» перед камерой</td></tr>
+      <tr><td class="k">Q (удерживать)</td><td>взять ближайший объект / ёмкость в руку</td></tr>
+      <tr><td class="k">ЛКМ при удержании Q</td><td>бросить объект толчком</td></tr>
+      <tr><td class="k">F</td><td>создать ёмкость (стакан → чаша → ванна)</td></tr>
+      <tr><td class="k">W A S D</td><td>перемещение, Shift — бег, Пробел — прыжок</td></tr>
+      <tr><td class="k">Мышь</td><td>осмотр (pointer lock)</td></tr>
+    </table>
+    <p class="sub">Карта — полоса 400×60 м. Вдоль неё: платформы с кранами, бассейны, горка для воды.
+    Наклоняйте ёмкости взглядом, наливайте и переливайте воду.</p>
+    <button class="go" id="startBtn">Играть</button>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* =====================================================================
+   ГИДРО-ПЕСОЧНИЦА — один файл, без сборки и внешних ассетов.
+   Разделы:
+     1. Константы и адаптивное качество
+     2. Сцена, свет, небо, туман
+     3. Земля + карта смоченности (лужи темнее и зеркальнее)
+     4. Генерация мира (полоса 400x60 м, POI, бассейны, горка)
+     5. SPH-физика воды (метод Клаве: двойная релаксация плотности)
+     6. Шейдер воды (Points: блик солнца, френель, глубинный цвет)
+     7. Твёрдые тела (шары, кубы, ёмкости) и коллайдеры
+     8. Игрок и управление (pointer lock, Q-захват, F-ёмкость)
+     9. Главный цикл, адаптивное качество, HUD
+   ===================================================================== */
+
+/* ============================ 1. КОНСТАНТЫ ============================ */
+const WORLD_LEN = 400, WORLD_WID = 60;          // размеры карты, м
+const HALF_L = WORLD_LEN / 2, HALF_W = WORLD_WID / 2;
+const GRAV = 9.8;
+const MAX_PARTICLES = 8000;                     // пул частиц
+const H = 0.42, H2 = H * H;                     // радиус влияния SPH
+const P_RADIUS = 0.1;                           // радиус столкновения частицы
+const RHO0 = 8, K_PRESS = 9, K_NEAR = 55;       // параметры двойной релаксации
+const VISC_SIGMA = 0.08, VISC_BETA = 0.02;      // линейная/квадратичная вязкость
+const V_MAX = 22;                               // предел скорости частицы
+
+const QUALITY = [
+  { name:'Высокое', maxP:8000, rate:320, substeps:2, shadow:2048, psize:1.0, pr:1.5 },
+  { name:'Среднее', maxP:5500, rate:230, substeps:1, shadow:1024, psize:1.1, pr:1.25 },
+  { name:'Низкое',  maxP:3200, rate:150, substeps:1, shadow:0,    psize:1.2, pr:1.0 },
+];
+let qLevel = 0;
+const q = () => QUALITY[qLevel];
+
+/* ============================ 2. СЦЕНА ============================ */
+const canvas = document.getElementById('c');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, QUALITY[0].pr));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xcfe0ea, 55, 430);
+
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 900);
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// Солнце — направленный свет с картой теней
+const sun = new THREE.DirectionalLight(0xfff2dd, 2.6);
+sun.position.set(60, 90, 35);
+sun.castShadow = true;
+sun.shadow.mapSize.set(QUALITY[0].shadow, QUALITY[0].shadow);
+sun.shadow.camera.near = 10; sun.shadow.camera.far = 260;
+sun.shadow.camera.left = -45; sun.shadow.camera.right = 45;
+sun.shadow.camera.top = 45;  sun.shadow.camera.bottom = -45;
+sun.shadow.bias = -0.0006;
+scene.add(sun, sun.target);
+
+// Небесный + отражённый свет
+scene.add(new THREE.HemisphereLight(0xbdd8ee, 0x54604a, 0.85));
+scene.add(new THREE.AmbientLight(0x404855, 0.5));
+
+// Купол неба: градиент + солнечный диск (шейдер, BackSide)
+const SUN_DIR = sun.position.clone().normalize();
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(750, 24, 16),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { uSun: { value: SUN_DIR } },
+    vertexShader: `
+      varying vec3 vDir;
+      void main(){ vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `
+      uniform vec3 uSun; varying vec3 vDir;
+      void main(){
+        float t = pow(clamp(vDir.y, 0.0, 1.0), 0.55);
+        vec3 col = mix(vec3(0.82,0.89,0.94), vec3(0.25,0.5,0.8), t);
+        float s = max(dot(normalize(vDir), uSun), 0.0);
+        col += vec3(1.0,0.9,0.7) * (pow(s, 900.0)*3.0 + pow(s, 12.0)*0.18);
+        gl_FragColor = vec4(col, 1.0);
+      }`
+  })
+);
+sky.renderOrder = -1;
+sky.frustumCulled = false;
+scene.add(sky);
+
+/* ==================== 3. ЗЕМЛЯ + КАРТА СМОЧЕННОСТИ ==================== */
+// Сетка смоченности: 1 клетка = 1 метр. Лужи темнее и зеркальнее.
+const WETW = WORLD_LEN, WETH = WORLD_WID;
+const wet = new Uint8Array(WETW * WETH);
+
+function wetIndex(x, z) {
+  const ix = Math.floor((x + HALF_L) * WETW / WORLD_LEN);
+  const iz = Math.floor((z + HALF_W) * WETH / WORLD_WID);
+  if (ix < 0 || iz < 0 || ix >= WETW || iz >= WETH) return -1;
+  return iz * WETW + ix;
+}
+function addWet(x, z, amt) {
+  const i = wetIndex(x, z);
+  if (i >= 0) wet[i] = Math.min(255, wet[i] + amt);
+}
+
+// Базовая текстура земли (шум травы/грязи) — рисуется один раз
+const baseC = document.createElement('canvas'); baseC.width = 1024; baseC.height = 160;
+{
+  const g = baseC.getContext('2d');
+  g.fillStyle = '#74875a'; g.fillRect(0, 0, 1024, 160);
+  for (let i = 0; i < 2600; i++) {
+    const x = Math.random() * 1024, y = Math.random() * 160, r = 2 + Math.random() * 9;
+    const t = Math.random();
+    g.fillStyle = t < 0.45 ? 'rgba(96,112,70,0.5)' : t < 0.8 ? 'rgba(118,128,88,0.45)'
+                : t < 0.93 ? 'rgba(120,100,72,0.4)' : 'rgba(140,150,110,0.35)';
+    g.beginPath(); g.arc(x, y, r, 0, 7); g.fill();
+  }
+  g.fillStyle = 'rgba(125,108,82,0.35)';   // тропа по центру
+  g.fillRect(0, 66, 1024, 28);
+}
+
+// Слой луж и слой шероховатости (мокрое = гладкое = блик)
+const wetC = document.createElement('canvas'); wetC.width = WETW; wetC.height = WETH;
+const wetCtx = wetC.getContext('2d');
+const roughC = document.createElement('canvas'); roughC.width = WETW; roughC.height = WETH;
+const roughCtx = roughC.getContext('2d');
+const mapC = document.createElement('canvas'); mapC.width = 1024; mapC.height = 160;
+const mapCtx = mapC.getContext('2d');
+
+const groundMap = new THREE.CanvasTexture(mapC);
+groundMap.colorSpace = THREE.SRGBColorSpace;
+groundMap.anisotropy = 4;
+const groundRough = new THREE.CanvasTexture(roughC);
+
+const groundMat = new THREE.MeshStandardMaterial({
+  map: groundMap, roughness: 1.0, roughnessMap: groundRough, metalness: 0.0,
+});
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(WORLD_LEN, WORLD_WID), groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Периодическая перерисовка текстур из сетки смоченности
+let wetTimer = 0;
+const wetImg = wetCtx.createImageData(WETW, WETH);
+const roughImg = roughCtx.createImageData(WETW, WETH);
+function refreshWetTextures() {
+  const wd = wetImg.data, rd = roughImg.data;
+  for (let i = 0, n = WETW * WETH; i < n; i++) {
+    const w = wet[i] / 255;
+    wd[i*4] = 16; wd[i*4+1] = 34; wd[i*4+2] = 52;             // тёмно-синяя вода
+    wd[i*4+3] = Math.round(w * 150);
+    rd[i*4] = rd[i*4+1] = rd[i*4+2] = Math.round(232 - w * 195); // мокрое → гладкое
+    rd[i*4+3] = 255;
+  }
+  wetCtx.putImageData(wetImg, 0, 0);
+  roughCtx.putImageData(roughImg, 0, 0);
+  mapCtx.drawImage(baseC, 0, 0);
+  mapCtx.drawImage(wetC, 0, 0, 1024, 160);   // мягкое масштабирование луж
+  groundMap.needsUpdate = true;
+  groundRough.needsUpdate = true;
+}
+
+/* ==================== 4. КОЛЛАЙДЕРЫ И ГЕНЕРАЦИЯ МИРА ==================== */
+// OBB (box с кватернионом) и сферы; AABB — для широкофазы
+const colliders = [];
+const _tmpV = new THREE.Vector3(), _tmpQ = new THREE.Quaternion();
+
+function updateBoxAABB(c) {
+  const m = new THREE.Matrix4().makeRotationFromQuaternion(c.q);
+  const e = c.he, el = m.elements;
+  const ex = Math.abs(el[0])*e.x + Math.abs(el[4])*e.y + Math.abs(el[8])*e.z;
+  const ey = Math.abs(el[1])*e.x + Math.abs(el[5])*e.y + Math.abs(el[9])*e.z;
+  const ez = Math.abs(el[2])*e.x + Math.abs(el[6])*e.y + Math.abs(el[10])*e.z;
+  c.aabb.min.set(c.pos.x - ex, c.pos.y - ey, c.pos.z - ez);
+  c.aabb.max.set(c.pos.x + ex, c.pos.y + ey, c.pos.z + ez);
+}
+function updateSphereAABB(c) {
+  c.aabb.min.set(c.pos.x - c.r, c.pos.y - c.r, c.pos.z - c.r);
+  c.aabb.max.set(c.pos.x + c.r, c.pos.y + c.r, c.pos.z + c.r);
+}
+
+// Широкофазная сетка коллайдеров (ячейка 2 м по XZ), плоские связанные списки
+const CG_CELL = 2, CGW = Math.ceil(WORLD_LEN / CG_CELL) + 4, CGH = Math.ceil(WORLD_WID / CG_CELL) + 4;
+const cgHead = new Int32Array(CGW * CGH).fill(-1);
+const cgNext = new Int32Array(4096);
+const colliderOrder = new Array(4096);
+let colliderCount = 0;
+function cgRebuild() {
+  cgHead.fill(-1);
+  colliderCount = 0;
+  for (const c of colliders) {
+    if (colliderCount >= cgNext.length) break;
+    const x0 = Math.max(0, Math.floor((c.aabb.min.x + HALF_L + 2) / CG_CELL));
+    const x1 = Math.min(CGW - 1, Math.floor((c.aabb.max.x + HALF_L + 2) / CG_CELL));
+    const z0 = Math.max(0, Math.floor((c.aabb.min.z + HALF_W + 2) / CG_CELL));
+    const z1 = Math.min(CGH - 1, Math.floor((c.aabb.max.z + HALF_W + 2) / CG_CELL));
+    for (let gz = z0; gz <= z1; gz++) for (let gx = x0; gx <= x1; gx++) {
+      const gi = gz * CGW + gx;
+      cgNext[colliderCount] = cgHead[gi];
+      cgHead[gi] = colliderCount;
+      colliderOrder[colliderCount] = c;
+      colliderCount++;
+    }
+  }
+}
+
+function addBoxCollider(pos, he, quat = null, vel = null) {
+  const qc = quat || new THREE.Quaternion();
+  const c = { kind:'box', pos, he, q: qc, invQ: qc.clone().invert(),
+              vel, body: null, owner: null,
+              aabb: { min:new THREE.Vector3(), max:new THREE.Vector3() } };
+  updateBoxAABB(c); colliders.push(c); return c;
+}
+
+// Материалы мира
+const matWood  = new THREE.MeshStandardMaterial({ color: 0x8a6a48, roughness: 0.9 });
+const matPipe  = new THREE.MeshStandardMaterial({ color: 0x5b7c8d, roughness: 0.4, metalness: 0.6 });
+const matTile  = new THREE.MeshStandardMaterial({ color: 0x6f9fc8, roughness: 0.35 });
+const matStone = new THREE.MeshStandardMaterial({ color: 0x9aa0a6, roughness: 0.85 });
+
+function box(w, h, d, x, y, z, mat, quat = null, collide = true) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mat);
+  m.position.set(x, y, z);
+  if (quat) m.quaternion.copy(quat);
+  m.castShadow = m.receiveShadow = true;
+  scene.add(m);
+  if (collide) addBoxCollider(m.position, new THREE.Vector3(w/2, h/2, d/2), quat ? quat.clone() : null);
+  return m;
+}
+
+// Декоративный кран на платформе
+function makeFaucet(x, z) {
+  box(0.25, 3.4, 0.25, x, 1.7, z, matPipe, null, false);
+  box(0.18, 0.18, 1.4, x, 3.3, z - 0.6, matPipe, null, false);
+  box(0.16, 0.5, 0.16, x, 3.05, z - 1.2, matPipe, null, false);
+}
+
+// Платформа с краном (на неё можно подняться по ступеням)
+function makePlatform(x, z) {
+  box(6, 0.4, 6, x, 2.2, z, matWood);
+  box(2.4, 0.5, 2.4, x + 3.0, 0.55, z, matWood);
+  box(2.4, 1.1, 2.4, x + 2.2, 1.1, z, matWood);
+  for (const sx of [-2.4, 2.4]) for (const sz of [-2.4, 2.4])
+    box(0.35, 2.0, 0.35, x + sx, 1.0, z + sz, matWood, null, false);
+  makeFaucet(x, z);
+}
+
+// Бассейн: дно + 4 стенки
+function makePool(x, z, size, depth) {
+  const t = 0.25;
+  box(size, 0.3, size, x, 0.15, z, matTile);
+  box(size, depth, t, x, depth/2, z - size/2, matTile);
+  box(size, depth, t, x, depth/2, z + size/2, matTile);
+  box(t, depth, size, x - size/2, depth/2, z, matTile);
+  box(t, depth, size, x + size/2, depth/2, z, matTile);
+}
+
+// Горка: наклонённый жёлоб — налитая сверху вода стекает по нему
+function makeSlide(x, z) {
+  const tilt = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), THREE.MathUtils.degToRad(14));
+  const qs = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+  qs.multiply(tilt);
+  const len = 11;
+  box(2.2, 0.25, len, x, 1.35, z, matStone, qs);
+  box(0.2, 0.5, len, x - 1.05, 1.7, z, matStone, qs);
+  box(0.2, 0.5, len, x + 1.05, 1.7, z, matStone, qs);
+  box(3, 2.2, 3, x - 5.2, 1.1, z - 4.5, matWood);
+}
+
+
+
+// Невидимые борта карты (вода и игрок остаются на полосе)
+addBoxCollider(new THREE.Vector3(0, 3, HALF_W + 0.5), new THREE.Vector3(HALF_L + 2, 6, 0.5));
+addBoxCollider(new THREE.Vector3(0, 3, -HALF_W - 0.5), new THREE.Vector3(HALF_L + 2, 6, 0.5));
+addBoxCollider(new THREE.Vector3(HALF_L + 0.5, 3, 0), new THREE.Vector3(0.5, 6, HALF_W + 2));
+addBoxCollider(new THREE.Vector3(-HALF_L - 0.5, 3, 0), new THREE.Vector3(0.5, 6, HALF_W + 2));
+
+/* ==================== ТВЁРДЫЕ ТЕЛА: шары и кубы ==================== */
+const bodies = [];     // динамические тела
+const containers = []; // ёмкости
+
+// Instanced-меши: по одному на все шары и все кубы
+const MAX_BODIES = 160;
+const sphereMesh = new THREE.InstancedMesh(new THREE.SphereGeometry(1, 18, 12),
+  new THREE.MeshStandardMaterial({ roughness: 0.45, metalness: 0.1 }), MAX_BODIES);
+const cubeMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1),
+  new THREE.MeshStandardMaterial({ roughness: 0.7, metalness: 0.05 }), MAX_BODIES);
+for (const im of [sphereMesh, cubeMesh]) {
+  im.castShadow = im.receiveShadow = true;
+  im.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  im.frustumCulled = false;
+  scene.add(im);
+}
+sphereMesh.count = cubeMesh.count = 0;
+const _col = new THREE.Color();
+const _m4 = new THREE.Matrix4();
+
+function makeBody(type, x, y, z, s) {
+  const density = 250 + Math.random() * 900;
+  let mass, he, r;
+  if (type === 'sphere') {
+    r = s; he = new THREE.Vector3(s, s, s);
+    mass = density * (4 / 3) * Math.PI * s * s * s;
+  } else {
+    he = new THREE.Vector3(s, s * (0.6 + Math.random() * 0.8), s * (0.6 + Math.random() * 0.8));
+    r = he.length() * 0.8;
+    mass = density * 8 * he.x * he.y * he.z;
+  }
+  const b = { type, pos: new THREE.Vector3(x, y, z), vel: new THREE.Vector3(),
+              r, he, mass, quat: new THREE.Quaternion(),
+              axis: new THREE.Vector3(1, 0, 0), angle: 0,
+              pushed: new THREE.Vector3(), col: null, isHeld: false, holdDist: 1.2 };
+  bodies.push(b);
+  return b;
+}
+
+// Разбросанные объекты вдоль всей полосы
+for (let i = 0; i < 44; i++) {
+  const x = (Math.random() - 0.5) * (WORLD_LEN - 20);
+  const z = (Math.random() - 0.5) * (WORLD_WID - 8);
+  const s = 0.3 + Math.random() * 0.8;
+  makeBody(Math.random() < 0.5 ? 'sphere' : 'cube', x, s + 0.5, z, s);
+}
+
+/* --------- Ёмкости: стакан / чаша / ванна (клавиша F циклически) --------- */
+const CUP_TYPES = [
+  { name:'Стакан', hx:0.20, hz:0.20, h:0.42, wall:0.03, color:0xd8e8f0, opacity:0.45 },
+  { name:'Чаша',   hx:0.38, hz:0.38, h:0.24, wall:0.04, color:0x3f7fb5, opacity:0.9 },
+  { name:'Ванна',  hx:0.85, hz:0.50, h:0.55, wall:0.05, color:0xe8eef2, opacity:0.9 },
+];
+let cupTypeIdx = 0;
+
+function buildContainerMesh(t) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({
+    color: t.color, roughness: 0.3, metalness: 0.05,
+    transparent: t.opacity < 1, opacity: t.opacity, side: THREE.DoubleSide,
+  });
+  const w = t.wall;
+  // дно + 4 стенки (совпадают с коллайдерами ниже)
+  const parts = [
+    [t.hx * 2, w, t.hz * 2, 0, w / 2, 0],
+    [w, t.h, t.hz * 2 - w * 2, -t.hx + w / 2, t.h / 2, 0],
+    [w, t.h, t.hz * 2 - w * 2, t.hx - w / 2, t.h / 2, 0],
+    [t.hx * 2 - w * 2, t.h, w, 0, t.h / 2, -t.hz + w / 2],
+    [t.hx * 2 - w * 2, t.h, w, 0, t.h / 2, t.hz - w / 2],
+  ];
+  for (const [sx, sy, sz, ox2, oy2, oz2] of parts) {
+    const m = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+    m.position.set(ox2, oy2, oz2);
+    m.castShadow = m.receiveShadow = true;
+    g.add(m);
+  }
+  return g;
+}
+
+function updateContainerTransform(c) {
+  c.group.position.copy(c.pos);
+  c.group.quaternion.copy(c.quat);
+  for (const wc of c.walls) {
+    wc.pos.copy(c.pos).add(_tmpV.copy(wc.off).applyQuaternion(c.quat));
+    wc.q.copy(c.quat); wc.invQ.copy(c.quat).invert();
+    updateBoxAABB(wc);
+  }
+}
+
+function spawnContainer(typeIdx, x, y, z) {
+  const t = CUP_TYPES[typeIdx];
+  const group = buildContainerMesh(t);
+  group.position.set(x, y, z);
+  scene.add(group);
+  const c = { pos: new THREE.Vector3(x, y, z), vel: new THREE.Vector3(),
+              quat: new THREE.Quaternion(), t, group, isHeld: false, holdDist: 1.2,
+              mass: 2 + t.hx * t.hz * t.h * 900, pushed: new THREE.Vector3(), walls: [] };
+  // 5 коллайдеров-стенок, жёстко привязанных к ёмкости
+  const w = t.wall;
+  const local = [
+    [[t.hx, w / 2, t.hz], [0, w / 2, 0]],
+    [[w / 2, t.h / 2, t.hz - w], [-t.hx + w / 2, t.h / 2, 0]],
+    [[w / 2, t.h / 2, t.hz - w], [t.hx - w / 2, t.h / 2, 0]],
+    [[t.hx - w, t.h / 2, w / 2], [0, t.h / 2, -t.hz + w / 2]],
+    [[t.hx - w, t.h / 2, w / 2], [0, t.h / 2, t.hz - w / 2]],
+  ];
+  for (const [he, off] of local) {
+    const col = { kind:'box', he:new THREE.Vector3(he[0], he[1], he[2]),
+                  off:new THREE.Vector3(off[0], off[1], off[2]),
+                  owner:c, pos:new THREE.Vector3(), q:new THREE.Quaternion(),
+                  invQ:new THREE.Quaternion(), vel:c.vel, body:null,
+                  aabb:{ min:new THREE.Vector3(), max:new THREE.Vector3() } };
+    c.walls.push(col);
+    colliders.push(col);
+  }
+  containers.push(c);
+  if (containers.length > 14) {   // ограничение: старые ёмкости убираем
+    const old = containers.shift();
+    scene.remove(old.group);
+    for (const wc of old.walls) {
+      const i = colliders.indexOf(wc);
+      if (i >= 0) colliders.splice(i, 1);
+    }
+  }
+  updateContainerTransform(c);
+  return c;
+}
+
+function spawnBucketWorld(x, z) { spawnContainer(1, x, 0.15, z); }
+
+// --- Точки интереса каждые ~50 м ---
+let poiKind = 0;
+for (let x = -175; x <= 175; x += 50) {
+  const kind = poiKind++ % 4;
+  if (kind === 0) makePlatform(x, 0);
+  else if (kind === 1) { makePool(x, 0, 5, 0.9); spawnBucketWorld(x + 3.5, 6); spawnBucketWorld(x + 4.5, 6); }
+  else if (kind === 2) makeSlide(x, 0);
+  else { makePool(x, 0, 7, 1.1); makePlatform(x + 6, 0); }
+}
+
+// Большие бассейны по краям карты
+makePool(-150, 18, 6, 1.0);
+makePool(150, -18, 8, 1.2);
+
+
+/* ==================== 5. SPH-ФИЗИКА ВОДЫ ==================== */
+// Пул частиц: типизированные массивы, swap-remove при удалении
+const px = new Float32Array(MAX_PARTICLES), py = new Float32Array(MAX_PARTICLES), pz = new Float32Array(MAX_PARTICLES);
+const vx = new Float32Array(MAX_PARTICLES), vy = new Float32Array(MAX_PARTICLES), vz = new Float32Array(MAX_PARTICLES);
+const ox = new Float32Array(MAX_PARTICLES), oy = new Float32Array(MAX_PARTICLES), oz = new Float32Array(MAX_PARTICLES);
+const foamA = new Float32Array(MAX_PARTICLES);
+const sizeA = new Float32Array(MAX_PARTICLES);
+const restT = new Float32Array(MAX_PARTICLES);
+let numActive = 0;
+let spawnCursor = 0;
+
+// Пространственная сетка: хеширование ячеек + counting sort
+const TABLE = 16384;
+const cellStart = new Uint32Array(TABLE + 1);
+const cellCursor = new Uint32Array(TABLE);
+const cellOf = new Uint32Array(MAX_PARTICLES);
+const sortedIdx = new Uint32Array(MAX_PARTICLES);
+const CELL_INV = 1 / H;
+function hashCell(cx, cy, cz) {
+  return ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791)) & (TABLE - 1);
+}
+function buildGrid() {
+  cellStart.fill(0);
+  for (let i = 0; i < numActive; i++) {
+    const h = hashCell(Math.floor((px[i] + 256) * CELL_INV),
+                       Math.floor(py[i] * CELL_INV),
+                       Math.floor((pz[i] + 256) * CELL_INV));
+    cellOf[i] = h;
+    cellStart[h]++;
+  }
+  let sum = 0;
+  for (let t = 0; t < TABLE; t++) { const c2 = cellStart[t]; cellStart[t] = sum; sum += c2; }
+  cellStart[TABLE] = sum;
+  cellCursor.set(cellStart.subarray(0, TABLE));
+  for (let i = 0; i < numActive; i++) sortedIdx[cellCursor[cellOf[i]]++] = i;
+}
+
+// Список пар соседей (строятся один раз на шаг, используются 3 раза)
+const MAX_PAIRS = 420000;
+const pairI = new Int32Array(MAX_PAIRS), pairJ = new Int32Array(MAX_PAIRS);
+let numPairs = 0;
+
+function buildPairs() {
+  numPairs = 0;
+  for (let i = 0; i < numActive; i++) {
+    const cx = Math.floor((px[i] + 256) * CELL_INV);
+    const cy = Math.floor(py[i] * CELL_INV);
+    const cz = Math.floor((pz[i] + 256) * CELL_INV);
+    for (let dz = -1; dz <= 1; dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      const h = hashCell(cx + dx, cy + dy, cz + dz);
+      const s = cellStart[h], e = cellStart[h + 1];
+      for (let k = s; k < e; k++) {
+        const j = sortedIdx[k];
+        if (j <= i) continue;
+        const ddx = px[j] - px[i], ddy = py[j] - py[i], ddz = pz[j] - pz[i];
+        if (ddx * ddx + ddy * ddy + ddz * ddz < H2 && numPairs < MAX_PAIRS) {
+          pairI[numPairs] = i; pairJ[numPairs] = j; numPairs++;
+        }
+      }
+    }
+  }
+}
+
+const rho = new Float32Array(MAX_PARTICLES), rhoN = new Float32Array(MAX_PARTICLES);
+const prArr = new Float32Array(MAX_PARTICLES), pnArr = new Float32Array(MAX_PARTICLES);
+
+// Удар частицы: пена + брызги (с бюджетом на кадр)
+let splashBudget = 0;
+function impact(i, speed) {
+  if (speed > 2.2) {
+    foamA[i] = Math.min(1, foamA[i] + speed * 0.12);
+    if (splashBudget > 0 && speed > 3.5) {
+      splashBudget--;
+      const n = spawnWater(px[i], py[i] + 0.03, pz[i],
+        vx[i] * 0.3 + (Math.random() - 0.5) * 2.4,
+        Math.abs(vy[i]) * 0.35 + 1.2 + Math.random() * 1.8,
+        vz[i] * 0.3 + (Math.random() - 0.5) * 2.4, 0.7);
+      if (n >= 0) foamA[n] = 0.9;
+    }
+  }
+}
+
+function spawnWater(x, y, z, svx, svy, svz, sizeMul = 1) {
+  let idx;
+  if (numActive < q().maxP) idx = numActive++;
+  else {  // пул полон — переиспользуем частицу, оставив пятно на земле
+    idx = (spawnCursor++ % numActive) | 0;
+    addWet(px[idx], pz[idx], 60);
+  }
+  px[idx] = x; py[idx] = y; pz[idx] = z;
+  vx[idx] = svx; vy[idx] = svy; vz[idx] = svz;
+  foamA[idx] = 0.35; restT[idx] = 0;
+  sizeA[idx] = (0.85 + Math.random() * 0.5) * sizeMul;
+  return idx;
+}
+
+function removeParticle(i) {
+  addWet(px[i], pz[i], 90);
+  const last = --numActive;
+  if (i !== last) {
+    px[i] = px[last]; py[i] = py[last]; pz[i] = pz[last];
+    vx[i] = vx[last]; vy[i] = vy[last]; vz[i] = vz[last];
+    foamA[i] = foamA[last]; sizeA[i] = sizeA[last]; restT[i] = restT[last];
+  }
+}
+
+// Поворот вектора кватернионом (inv=true — обратным, т.е. мир→локаль)
+const _rot = { x: 0, y: 0, z: 0 };
+function rotQuat(vx_, vy_, vz_, qt, inv) {
+  const qx = inv ? -qt.x : qt.x, qy = inv ? -qt.y : qt.y, qz = inv ? -qt.z : qt.z, qw = qt.w;
+  const tx = 2 * (qy * vz_ - qz * vy_);
+  const ty = 2 * (qz * vx_ - qx * vz_);
+  const tz = 2 * (qx * vy_ - qy * vx_);
+  _rot.x = vx_ + qw * tx + (qy * tz - qz * ty);
+  _rot.y = vy_ + qw * ty + (qz * tx - qx * tz);
+  _rot.z = vz_ + qw * tz + (qx * ty - qy * tx);
+  return _rot;
+}
+
+// Столкновение частицы с OBB (в локальном пространстве бокса)
+function collideParticleBox(i, c) {
+  const d = rotQuat(px[i] - c.pos.x, py[i] - c.pos.y, pz[i] - c.pos.z, c.invQ, true);
+  const lx = d.x, ly = d.y, lz = d.z;
+  const e = c.he;
+  const qx = Math.max(-e.x, Math.min(e.x, lx));
+  const qy = Math.max(-e.y, Math.min(e.y, ly));
+  const qz = Math.max(-e.z, Math.min(e.z, lz));
+  let nx, ny, nz, pen;
+  const ddx = lx - qx, ddy = ly - qy, ddz = lz - qz;
+  const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+  if (d2 > 1e-12) {
+    if (d2 >= P_RADIUS * P_RADIUS) return;   // вне радиуса частицы
+    const dist = Math.sqrt(d2);
+    nx = ddx / dist; ny = ddy / dist; nz = ddz / dist;
+    pen = P_RADIUS - dist;
+  } else {
+    // частица внутри бокса — выталкиваем по оси минимального проникновения
+    const sx = e.x - Math.abs(lx), sy = e.y - Math.abs(ly), sz = e.z - Math.abs(lz);
+    if (sx < sy && sx < sz) { nx = lx < 0 ? -1 : 1; ny = 0; nz = 0; pen = sx + P_RADIUS; }
+    else if (sy < sz)       { nx = 0; ny = ly < 0 ? -1 : 1; nz = 0; pen = sy + P_RADIUS; }
+    else                    { nx = 0; ny = 0; nz = lz < 0 ? -1 : 1; pen = sz + P_RADIUS; }
+  }
+  // нормаль обратно в мировые координаты
+  const w = rotQuat(nx, ny, nz, c.q, false);
+  const wnx = w.x, wny = w.y, wnz = w.z;
+  px[i] += wnx * pen; py[i] += wny * pen; pz[i] += wnz * pen;
+  // относительная нормальная скорость гасится, добавляется скорость тела
+  let bvx = 0, bvy = 0, bvz = 0;
+  if (c.vel) { bvx = c.vel.x; bvy = c.vel.y; bvz = c.vel.z; }
+  const vn = (vx[i] - bvx) * wnx + (vy[i] - bvy) * wny + (vz[i] - bvz) * wnz;
+  if (vn < 0) {
+    const jn = -vn * 1.25;
+    vx[i] += wnx * jn; vy[i] += wny * jn; vz[i] += wnz * jn;
+    impact(i, -vn);
+    // вода толкает тело-владелец (ёмкость)
+    if (c.owner) {
+      c.owner.pushed.x -= wnx * vn * 6;
+      c.owner.pushed.y -= wny * vn * 6;
+      c.owner.pushed.z -= wnz * vn * 6;
+    }
+  }
+}
+
+function collideParticleSphere(i, c) {
+  const dx = px[i] - c.pos.x, dy = py[i] - c.pos.y, dz = pz[i] - c.pos.z;
+  const rr = c.r + P_RADIUS;
+  const d2 = dx * dx + dy * dy + dz * dz;
+  if (d2 >= rr * rr || d2 < 1e-12) return;
+  const dd = Math.sqrt(d2), inv = 1 / dd;
+  const nx = dx * inv, ny = dy * inv, nz = dz * inv;
+  const pen = rr - dd;
+  px[i] += nx * pen; py[i] += ny * pen; pz[i] += nz * pen;
+  let bvx = 0, bvy = 0, bvz = 0;
+  if (c.vel) { bvx = c.vel.x; bvy = c.vel.y; bvz = c.vel.z; }
+  const vn = (vx[i] - bvx) * nx + (vy[i] - bvy) * ny + (vz[i] - bvz) * nz;
+  if (vn < 0) {
+    const jn = -vn * 1.3;
+    vx[i] += nx * jn; vy[i] += ny * jn; vz[i] += nz * jn;
+    impact(i, -vn);
+    // ответный импульс телу: вода давит и раскачивает объекты
+    if (c.body) {
+      const b = c.body;
+      const push = -vn * 60 / b.mass;
+      b.vel.x += nx * push; b.vel.y += ny * push; b.vel.z += nz * push;
+    }
+  }
+}
+
+// Столкновения частицы с миром через широкофазную сетку
+function collideParticleWorld(i) {
+  const gx = Math.floor((px[i] + HALF_L + 2) / CG_CELL);
+  const gz = Math.floor((pz[i] + HALF_W + 2) / CG_CELL);
+  if (gx < 0 || gz < 0 || gx >= CGW || gz >= CGH) return;
+  let ci = cgHead[gz * CGW + gx];
+  while (ci !== -1) {
+    const c = colliderOrder[ci];
+    ci = cgNext[ci];
+    if (px[i] < c.aabb.min.x - P_RADIUS || px[i] > c.aabb.max.x + P_RADIUS) continue;
+    if (pz[i] < c.aabb.min.z - P_RADIUS || pz[i] > c.aabb.max.z + P_RADIUS) continue;
+    if (py[i] < c.aabb.min.y - P_RADIUS || py[i] > c.aabb.max.y + P_RADIUS) continue;
+    if (c.kind === 'box') collideParticleBox(i, c);
+    else collideParticleSphere(i, c);
+  }
+}
+
+// Один шаг SPH: метод Клаве (viscosity → advect → double density relaxation → collisions)
+function waterStep(dt) {
+  // 1) гравитация
+  for (let i = 0; i < numActive; i++) vy[i] -= GRAV * dt;
+
+  // 2) сетка и пары соседей
+  buildGrid();
+  buildPairs();
+
+  // 3) вязкость — импульсы вдоль линии центров (гасит брызгообразование)
+  for (let p = 0; p < numPairs; p++) {
+    const i = pairI[p], j = pairJ[p];
+    const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 < 1e-12) continue;
+    const dd = Math.sqrt(d2), inv = 1 / dd;
+    const nx = dx * inv, ny = dy * inv, nz = dz * inv;
+    const u = (vx[i] - vx[j]) * nx + (vy[i] - vy[j]) * ny + (vz[i] - vz[j]) * nz;
+    if (u > 0) {
+      const q1 = 1 - dd / H;
+      const I = dt * q1 * (VISC_SIGMA * u + VISC_BETA * u * u) * 0.5;
+      vx[i] -= nx * I; vy[i] -= ny * I; vz[i] -= nz * I;
+      vx[j] += nx * I; vy[j] += ny * I; vz[j] += nz * I;
+    }
+  }
+
+  // 4) предсказание позиций
+  for (let i = 0; i < numActive; i++) {
+    ox[i] = px[i]; oy[i] = py[i]; oz[i] = pz[i];
+    px[i] += vx[i] * dt; py[i] += vy[i] * dt; pz[i] += vz[i] * dt;
+  }
+
+  // 5) плотности по парам (линейные ядра Клаве)
+  rho.fill(0, 0, numActive); rhoN.fill(0, 0, numActive);
+  for (let p = 0; p < numPairs; p++) {
+    const i = pairI[p], j = pairJ[p];
+    const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= H2) continue;
+    const q1 = 1 - Math.sqrt(d2) / H;
+    const q2 = q1 * q1, q3 = q2 * q1;
+    rho[i] += q2; rho[j] += q2;
+    rhoN[i] += q3; rhoN[j] += q3;
+  }
+  for (let i = 0; i < numActive; i++) {
+    prArr[i] = K_PRESS * (rho[i] - RHO0);
+    pnArr[i] = K_NEAR * rhoN[i];
+  }
+
+  // 6) двойная релаксация: избыток давления раздвигает, недостаток стягивает (натяжение)
+  const maxD = 0.06;
+  for (let p = 0; p < numPairs; p++) {
+    const i = pairI[p], j = pairJ[p];
+    const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= H2 || d2 < 1e-12) continue;
+    const dd = Math.sqrt(d2), inv = 1 / dd;
+    const q1 = 1 - dd / H;
+    let D = dt * dt * ((prArr[i] + prArr[j]) * q1 + (pnArr[i] + pnArr[j]) * q1 * q1) * 0.5;
+    if (D > maxD) D = maxD; else if (D < -maxD) D = -maxD;
+    const mx = dx * inv * D, my = dy * inv * D, mz = dz * inv * D;
+    px[j] += mx; py[j] += my; pz[j] += mz;
+    px[i] -= mx; py[i] -= my; pz[i] -= mz;
+  }
+
+  // 7) столкновения с геометрией + борта полосы
+  for (let i = 0; i < numActive; i++) {
+    collideParticleWorld(i);
+    if (py[i] < P_RADIUS) {
+      const sp = -vy[i];
+      py[i] = P_RADIUS;
+      if (vy[i] < 0) { impact(i, sp); vy[i] = -vy[i] * 0.22; }   // всплеск о землю
+      vx[i] *= 0.965; vz[i] *= 0.965;                            // трение → растекается лужей
+    }
+    if (px[i] < -HALF_L + 0.2) { px[i] = -HALF_L + 0.2; vx[i] *= -0.3; }
+    if (px[i] >  HALF_L - 0.2) { px[i] =  HALF_L - 0.2; vx[i] *= -0.3; }
+    if (pz[i] < -HALF_W + 0.2) { pz[i] = -HALF_W + 0.2; vz[i] *= -0.3; }
+    if (pz[i] >  HALF_W - 0.2) { pz[i] =  HALF_W - 0.2; vz[i] *= -0.3; }
+  }
+
+  // 8) скорость из позиций + ограничения + пена и испарение
+  const invDt = 1 / dt;
+  for (let i = 0; i < numActive; i++) {
+    vx[i] = (px[i] - ox[i]) * invDt;
+    vy[i] = (py[i] - oy[i]) * invDt;
+    vz[i] = (pz[i] - oz[i]) * invDt;
+    const sp2 = vx[i] * vx[i] + vy[i] * vy[i] + vz[i] * vz[i];
+    if (sp2 > V_MAX * V_MAX) {
+      const s = V_MAX / Math.sqrt(sp2);
+      vx[i] *= s; vy[i] *= s; vz[i] *= s;
+    }
+    foamA[i] *= Math.exp(-dt * 2.2);
+    // «спокойная» вода на земле постепенно испаряется, оставляя мокрое пятно
+    if (py[i] < 0.16 && sp2 < 0.3) {
+      restT[i] += dt;
+      addWet(px[i], pz[i], dt * 20);
+      if (restT[i] > 28 + (i % 10)) removeParticle(i);
+    } else restT[i] = 0;
+  }
+}
+
+/* ==================== 6. РЕНДЕР ВОДЫ (Points + шейдер) ==================== */
+const waterGeo = new THREE.BufferGeometry();
+const posAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES * 3), 3).setUsage(THREE.DynamicDrawUsage);
+const foamAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES), 1).setUsage(THREE.DynamicDrawUsage);
+const sizeAttr = new THREE.BufferAttribute(new Float32Array(MAX_PARTICLES), 1).setUsage(THREE.DynamicDrawUsage);
+waterGeo.setAttribute('position', posAttr);
+waterGeo.setAttribute('aFoam', foamAttr);
+waterGeo.setAttribute('aSize', sizeAttr);
+waterGeo.setDrawRange(0, 0);
+waterGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 1e4);
+
+const waterMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, depthTest: true,
+  uniforms: {
+    uPointScale: { value: 700 },
+    uLightDir:   { value: new THREE.Vector3(0.5, 0.8, 0.3) },
+    uFogColor:   { value: new THREE.Color(0xcfe0ea) },
+    uFogNear:    { value: 55 }, uFogFar: { value: 430 },
+    uSizeMul:    { value: 1 },
+  },
+  vertexShader: `
+    uniform float uPointScale, uSizeMul;
+    attribute float aFoam, aSize;
+    varying float vFoam, vDepth;
+    void main(){
+      vec4 mv = modelViewMatrix * vec4(position, 1.0);
+      vDepth = -mv.z;
+      vFoam = aFoam;
+      gl_PointSize = clamp(aSize * uSizeMul * uPointScale / max(0.15, vDepth), 1.0, 90.0);
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    uniform vec3 uLightDir, uFogColor;
+    uniform float uFogNear, uFogFar;
+    varying float vFoam, vDepth;
+    void main(){
+      vec2 c = gl_PointCoord * 2.0 - 1.0;
+      float r2 = dot(c, c);
+      if (r2 > 1.0) discard;
+      float nz = sqrt(1.0 - r2);
+      vec3 n = normalize(vec3(c.x, -c.y, nz));           // псевдонормаль капли
+      vec3 v = vec3(0.0, 0.0, 1.0);
+      float ndv = clamp(dot(n, v), 0.0, 1.0);
+      float fres = pow(1.0 - ndv, 2.0);                  // френель по краям капли
+      vec3 deep = vec3(0.03, 0.15, 0.30);
+      vec3 shallow = vec3(0.38, 0.68, 0.88);
+      vec3 col = mix(deep, shallow, clamp(fres * 1.4 + vFoam * 0.8, 0.0, 1.0));
+      vec3 hlf = normalize(uLightDir + v);
+      float spec = pow(max(dot(n, hlf), 0.0), 120.0) * (1.2 + vFoam * 2.0);  // блик солнца
+      float edge = smoothstep(1.0, 0.55, r2);            // мягкий край
+      float alpha = clamp(0.55 + fres * 0.45 + vFoam * 0.3, 0.0, 0.95) * edge;
+      float fogF = smoothstep(uFogNear, uFogFar, vDepth);
+      col = mix(col, uFogColor, fogF);
+      gl_FragColor = vec4(col + vec3(spec), alpha);
+    }`,
+});
+const waterPoints = new THREE.Points(waterGeo, waterMat);
+waterPoints.frustumCulled = false;
+waterPoints.renderOrder = 5;
+scene.add(waterPoints);
+
+function syncWaterGeometry() {
+  const pa = posAttr.array, fa = foamAttr.array, sa = sizeAttr.array;
+  for (let i = 0; i < numActive; i++) {
+    pa[i * 3] = px[i]; pa[i * 3 + 1] = py[i]; pa[i * 3 + 2] = pz[i];
+    fa[i] = foamA[i]; sa[i] = sizeA[i];
+  }
+  posAttr.needsUpdate = foamAttr.needsUpdate = sizeAttr.needsUpdate = true;
+  waterGeo.setDrawRange(0, numActive);
+}
+
+/* ==================== 8. ИГРОК И УПРАВЛЕНИЕ ==================== */
+const player = {
+  pos: new THREE.Vector3(0, 0, 24),
+  vel: new THREE.Vector3(),
+  yaw: Math.PI, pitch: -0.05,
+  onGround: true, R: 0.35, EYE: 1.7,
+};
+
+const keys = {};
+let pouring = false, grabHeld = false;
+let held = null, heldKind = null;      // 'body' | 'container'
+let throwCooldown = 0;
+let justThrown = null, justThrownTimer = 0;
+
+let locked = false;
+const overlay = document.getElementById('overlay');
+document.getElementById('startBtn').addEventListener('click', () => canvas.requestPointerLock());
+document.addEventListener('pointerlockchange', () => {
+  locked = document.pointerLockElement === canvas;
+  overlay.style.display = locked ? 'none' : 'flex';
+  if (!locked) { pouring = false; grabHeld = false; releaseHeld(); }
+});
+addEventListener('mousemove', e => {
+  if (!locked) return;
+  player.yaw -= e.movementX * 0.0023;
+  player.pitch -= e.movementY * 0.0023;
+  player.pitch = Math.max(-1.45, Math.min(1.45, player.pitch));
+});
+addEventListener('mousedown', e => {
+  if (!locked || e.button !== 0) return;
+  if (held) throwHeld();      // толчок ЛКМ при удержании Q — бросок
+  else pouring = true;
+});
+addEventListener('mouseup', e => { if (e.button === 0) pouring = false; });
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'KeyQ' && locked) grabHeld = true;
+  if (e.code === 'KeyF' && locked) cycleSpawnContainer();
+  if (e.code === 'Space') e.preventDefault();
+});
+addEventListener('keyup', e => {
+  keys[e.code] = false;
+  if (e.code === 'KeyQ') { grabHeld = false; releaseHeld(); }
+});
+
+const camDir = new THREE.Vector3();
+function updateCameraVectors() {
+  camera.rotation.set(player.pitch, player.yaw, 0, 'YXZ');
+  camera.getWorldDirection(camDir);
+}
+
+/* ---- Кран перед камерой: непрерывная струя при удержании ЛКМ ---- */
+let emitAcc = 0;
+const muzzle = new THREE.Vector3();
+function updateFaucet(dt) {
+  if (!pouring || held) return;
+  emitAcc += dt * q().rate;
+  muzzle.copy(camera.position).addScaledVector(camDir, 0.75);
+  muzzle.y -= 0.18;
+  while (emitAcc >= 1) {
+    emitAcc--;
+    spawnWater(
+      muzzle.x + (Math.random() - 0.5) * 0.05,
+      muzzle.y + (Math.random() - 0.5) * 0.05,
+      muzzle.z + (Math.random() - 0.5) * 0.05,
+      camDir.x * 5.5 + (Math.random() - 0.5) * 0.7,
+      camDir.y * 5.5,
+      camDir.z * 5.5 + (Math.random() - 0.5) * 0.7);
+  }
+}
+
+/* ---- Захват объектов (Q): ближайший по лучу взгляда ---- */
+function findNearest() {
+  let best = null, bestKind = null, bestD = 4.5;
+  for (const b of bodies) {
+    if (b === justThrown && justThrownTimer > 0) continue;
+    const d = b.pos.distanceTo(camera.position);
+    if (d < bestD && _tmpV.copy(b.pos).sub(camera.position).normalize().dot(camDir) > 0.35) {
+      best = b; bestKind = 'body'; bestD = d;
+    }
+  }
+  for (const c of containers) {
+    if (c === justThrown && justThrownTimer > 0) continue;
+    const d = c.pos.distanceTo(camera.position);
+    if (d < bestD && _tmpV.copy(c.pos).sub(camera.position).normalize().dot(camDir) > 0.35) {
+      best = c; bestKind = 'container'; bestD = d;
+    }
+  }
+  return best ? { obj: best, kind: bestKind } : null;
+}
+
+const _prevHoldPos = new THREE.Vector3();
+function grabNearest() {
+  const found = findNearest();
+  if (!found) return;
+  held = found.obj; heldKind = found.kind;
+  held.isHeld = true;
+  const rad = heldKind === 'body' ? held.r : Math.max(held.t.hx, held.t.hz, held.t.h);
+  held.holdDist = Math.max(1.1, rad * 1.4 + 0.7);
+  _prevHoldPos.copy(held.pos);
+}
+
+function releaseHeld() {
+  if (!held) return;
+  held.isHeld = false;
+  held = null; heldKind = null;
+}
+
+function throwHeld() {
+  if (!held) return;
+  held.vel.copy(camDir).multiplyScalar(13).addScaledVector(player.vel, 0.4);
+  justThrown = held; justThrownTimer = 0.7;
+  held.isHeld = false; held = null; heldKind = null;
+  throwCooldown = 0.35;
+}
+
+function updateHeld(dt) {
+  throwCooldown = Math.max(0, throwCooldown - dt);
+  justThrownTimer = Math.max(0, justThrownTimer - dt);
+  if (grabHeld && !held && throwCooldown <= 0) grabNearest();
+  if (!held) return;
+  // объект «парит» перед камерой; скорость считаем для броска и толкания воды
+  const target = _tmpV.copy(camera.position).addScaledVector(camDir, held.holdDist);
+  const k = 1 - Math.exp(-dt * 18);
+  held.pos.lerp(target, k);
+  held.vel.copy(held.pos).sub(_prevHoldPos).divideScalar(Math.max(dt, 1e-4));
+  _prevHoldPos.copy(held.pos);
+  if (heldKind === 'container') {
+    // наклон ёмкости следует за взглядом — можно зачерпнуть и вылить
+    _tmpQ.setFromEuler(new THREE.Euler(player.pitch, player.yaw, 0, 'YXZ'));
+    held.quat.slerp(_tmpQ, 1 - Math.exp(-dt * 10));
+  }
+  if (held.pos.distanceTo(camera.position) > 3.4) releaseHeld();
+}
+
+/* ---- F: циклическое создание ёмкостей перед камерой ---- */
+const tipEl = document.getElementById('tip');
+function cycleSpawnContainer() {
+  spawnContainer(cupTypeIdx,
+    camera.position.x + camDir.x * 2.4,
+    Math.max(0.5, camera.position.y - 1.2),
+    camera.position.z + camDir.z * 2.4);
+  tipEl.textContent = 'Создано: ' + CUP_TYPES[cupTypeIdx].name +
+    ' (F — следующая: ' + CUP_TYPES[(cupTypeIdx + 1) % CUP_TYPES.length].name + ')';
+  cupTypeIdx = (cupTypeIdx + 1) % CUP_TYPES.length;
+}
+
+/* ---- Движение игрока: WASD + Shift + прыжок ---- */
+const _fwd = new THREE.Vector3(), _right = new THREE.Vector3();
+function updatePlayer(dt) {
+  const run = keys['ShiftLeft'] || keys['ShiftRight'];
+  const speed = run ? 8 : 4.4;
+  _fwd.set(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+  _right.set(-_fwd.z, 0, _fwd.x);
+  let mx = 0, mz = 0;
+  if (keys['KeyW']) { mx += _fwd.x; mz += _fwd.z; }
+  if (keys['KeyS']) { mx -= _fwd.x; mz -= _fwd.z; }
+  if (keys['KeyD']) { mx += _right.x; mz += _right.z; }
+  if (keys['KeyA']) { mx -= _right.x; mz -= _right.z; }
+  const ml = Math.hypot(mx, mz);
+  if (ml > 0) { mx /= ml; mz /= ml; }
+  player.vel.x += (mx * speed - player.vel.x) * Math.min(1, dt * 10);
+  player.vel.z += (mz * speed - player.vel.z) * Math.min(1, dt * 10);
+  player.vel.y -= 16 * dt;
+  if (keys['Space'] && player.onGround) { player.vel.y = 6.2; player.onGround = false; }
+  player.pos.x += player.vel.x * dt;
+  player.pos.y += player.vel.y * dt;
+  player.pos.z += player.vel.z * dt;
+
+  player.onGround = false;
+  if (player.pos.y <= 0) { player.pos.y = 0; player.vel.y = 0; player.onGround = true; }
+
+  // столкновения со статичными коллайдерами (на платформы можно встать)
+  const pr = player.R, ph = 1.8;
+  for (const c of colliders) {
+    if (c.vel) continue;   // динамические тела отталкиваются отдельно
+    const min = c.aabb.min, max = c.aabb.max;
+    if (player.pos.x + pr < min.x || player.pos.x - pr > max.x) continue;
+    if (player.pos.z + pr < min.z || player.pos.z - pr > max.z) continue;
+    if (player.pos.y + ph < min.y || player.pos.y > max.y) continue;
+    if (player.vel.y <= 0 && player.pos.y > max.y - 0.55) {
+      player.pos.y = max.y; player.vel.y = 0; player.onGround = true; continue;
+    }
+    const dxl = player.pos.x + pr - min.x, dxr = max.x - (player.pos.x - pr);
+    const dzl = player.pos.z + pr - min.z, dzr = max.z - (player.pos.z - pr);
+    const m = Math.min(dxl, dxr, dzl, dzr);
+    if (m === dxl)      { player.pos.x = min.x - pr; player.vel.x = Math.min(0, player.vel.x); }
+    else if (m === dxr) { player.pos.x = max.x + pr; player.vel.x = Math.max(0, player.vel.x); }
+    else if (m === dzl) { player.pos.z = min.z - pr; player.vel.z = Math.min(0, player.vel.z); }
+    else                { player.pos.z = max.z + pr; player.vel.z = Math.max(0, player.vel.z); }
+  }
+
+  // игрок отталкивает динамические тела
+  for (const b of bodies) {
+    const dx = b.pos.x - player.pos.x, dz = b.pos.z - player.pos.z;
+    const rr = b.r + pr;
+    const d2 = dx * dx + dz * dz;
+    if (d2 < rr * rr && d2 > 1e-6 && Math.abs(b.pos.y - player.pos.y) < 2) {
+      const dd = Math.sqrt(d2), nx = dx / dd, nz = dz / dd;
+      const push = (rr - dd) * 8 / b.mass;
+      b.vel.x += nx * push; b.vel.z += nz * push;
+      player.pos.x -= nx * (rr - dd) * 0.5; player.pos.z -= nz * (rr - dd) * 0.5;
+    }
+  }
+
+  player.pos.x = Math.max(-HALF_L + 1, Math.min(HALF_L - 1, player.pos.x));
+  player.pos.z = Math.max(-HALF_W + 1, Math.min(HALF_W - 1, player.pos.z));
+  camera.position.set(player.pos.x, player.pos.y + player.EYE, player.pos.z);
+}
+
+/* ==================== 7. ФИЗИКА ТВЁРДЫХ ТЕЛ ==================== */
+function stepBodies(dt) {
+  for (const b of bodies) {
+    b.vel.y -= GRAV * dt;
+    b.vel.multiplyScalar(1 - 0.02 * dt);
+    b.pos.addScaledVector(b.vel, dt);
+    const halfY = b.type === 'sphere' ? b.r : b.he.y;
+    if (b.pos.y - halfY < 0) {
+      b.pos.y = halfY;
+      if (b.vel.y < 0) b.vel.y = -b.vel.y * 0.25;
+      b.vel.x *= 0.94; b.vel.z *= 0.94;
+    }
+    // накопленный импульс от воды
+    b.pos.addScaledVector(b.pushed, dt * 0.9);
+    b.vel.addScaledVector(b.pushed, dt * 2.2);
+    b.pushed.set(0, 0, 0);
+    // статичные коллайдеры (AABB-выталкивание)
+    for (const c of colliders) {
+      if (c.vel) continue;
+      const min = c.aabb.min, max = c.aabb.max;
+      if (b.pos.x + b.r < min.x || b.pos.x - b.r > max.x) continue;
+      if (b.pos.z + b.r < min.z || b.pos.z - b.r > max.z) continue;
+      if (b.pos.y + b.r < min.y || b.pos.y - b.r > max.y) continue;
+      const bx1 = b.pos.x + b.r - min.x, bx2 = max.x - (b.pos.x - b.r);
+      const by1 = b.pos.y + b.r - min.y, by2 = max.y - (b.pos.y - b.r);
+      const bz1 = b.pos.z + b.r - min.z, bz2 = max.z - (b.pos.z - b.r);
+      const m = Math.min(bx1, bx2, by1, by2, bz1, bz2);
+      if (m === by1 && b.vel.y < 0) { b.pos.y = min.y - b.r; b.vel.y *= -0.25; }
+      else if (m === by2) { b.pos.y = max.y + b.r; b.vel.y = Math.max(0, b.vel.y); }
+      else if (m === bx1) { b.pos.x = min.x - b.r; b.vel.x *= -0.3; }
+      else if (m === bx2) { b.pos.x = max.x + b.r; b.vel.x *= -0.3; }
+      else if (m === bz1) { b.pos.z = min.z - b.r; b.vel.z *= -0.3; }
+      else { b.pos.z = max.z + b.r; b.vel.z *= -0.3; }
+    }
+    b.pos.x = Math.max(-HALF_L + 0.3, Math.min(HALF_L - 0.3, b.pos.x));
+    b.pos.z = Math.max(-HALF_W + 0.3, Math.min(HALF_W - 0.3, b.pos.z));
+    // качение шара (визуальное вращение)
+    if (b.type === 'sphere') {
+      const sp = Math.hypot(b.vel.x, b.vel.z);
+      if (sp > 0.05 && b.pos.y <= b.r + 0.02) {
+        b.axis.set(b.vel.z, 0, -b.vel.x).normalize();
+        b.angle += sp / b.r * dt;
+      }
+    }
+    b.col.pos.copy(b.pos);
+    updateSphereAABB(b.col);
+  }
+  // столкновения тел между собой (сферическое приближение, массы учитываются)
+  for (let a = 0; a < bodies.length; a++) for (let b = a + 1; b < bodies.length; b++) {
+    const A = bodies[a], B = bodies[b];
+    const dx = B.pos.x - A.pos.x, dy = B.pos.y - A.pos.y, dz = B.pos.z - A.pos.z;
+    const rr = A.r + B.r;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 >= rr * rr || d2 < 1e-9) continue;
+    const dd = Math.sqrt(d2), nx = dx / dd, ny = dy / dd, nz = dz / dd, pen = rr - dd;
+    const ma = A.mass, mb = B.mass, inv = 1 / (ma + mb);
+    A.pos.x -= nx * pen * (mb * inv); A.pos.y -= ny * pen * (mb * inv); A.pos.z -= nz * pen * (mb * inv);
+    B.pos.x += nx * pen * (ma * inv); B.pos.y += ny * pen * (ma * inv); B.pos.z += nz * pen * (ma * inv);
+    const rvn = (B.vel.x - A.vel.x) * nx + (B.vel.y - A.vel.y) * ny + (B.vel.z - A.vel.z) * nz;
+    if (rvn < 0) {
+      const j = -rvn * 1.25 * inv;
+      A.vel.x -= nx * j * mb; A.vel.y -= ny * j * mb; A.vel.z -= nz * j * mb;
+      B.vel.x += nx * j * ma; B.vel.y += ny * j * ma; B.vel.z += nz * j * ma;
+    }
+  }
+  // ёмкости: гравитация, опора на землю, толкание водой и брошенными телами
+  for (const c of containers) {
+    if (!c.isHeld) c.vel.y -= GRAV * dt;
+    c.vel.multiplyScalar(1 - 0.05 * dt);
+    c.pos.addScaledVector(c.vel, dt);
+    // самая низкая точка по 8 углам — опора на землю
+    let minY = Infinity;
+    for (let sx = -1; sx <= 1; sx += 2) for (let sy = -1; sy <= 1; sy += 2) for (let sz = -1; sz <= 1; sz += 2) {
+      _tmpV.set(sx * c.t.hx, sy * c.t.h / 2, sz * c.t.hz).applyQuaternion(c.quat).add(c.pos);
+      if (_tmpV.y < minY) minY = _tmpV.y;
+    }
+    if (minY < 0 && !c.isHeld) {
+      c.pos.y -= minY;
+      if (c.vel.y < 0) c.vel.y *= -0.15;
+      c.vel.x *= 0.92; c.vel.z *= 0.92;
+    }
+    c.pos.addScaledVector(c.pushed, dt * 0.9);
+    c.vel.addScaledVector(c.pushed, dt * 2.2);
+    c.pushed.set(0, 0, 0);
+    c.pos.x = Math.max(-HALF_L + 0.5, Math.min(HALF_L - 0.5, c.pos.x));
+    c.pos.z = Math.max(-HALF_W + 0.5, Math.min(HALF_W - 0.5, c.pos.z));
+    updateContainerTransform(c);
+  }
+}
+
+// Синхронизация instanced-мешей с физикой
+function syncBodiesToScene() {
+  let si = 0, ci = 0;
+  for (const b of bodies) {
+    if (b.type === 'sphere') {
+      _m4.makeRotationAxis(b.axis, b.angle);
+      _m4.setPosition(b.pos);
+      sphereMesh.setMatrixAt(si, _m4);
+      sphereMesh.setColorAt(si, _col.setHSL(0.02 + (si % 7) * 0.09, 0.55, 0.5));
+      si++;
+    } else {
+      _m4.makeScale(b.he.x * 2, b.he.y * 2, b.he.z * 2);
+      _m4.setPosition(b.pos);
+      cubeMesh.setMatrixAt(ci, _m4);
+      cubeMesh.setColorAt(ci, _col.setHSL(0.55 + (ci % 5) * 0.07, 0.35, 0.55));
+      ci++;
+    }
+  }
+  sphereMesh.count = si; cubeMesh.count = ci;
+  if (si) { sphereMesh.instanceMatrix.needsUpdate = true; if (sphereMesh.instanceColor) sphereMesh.instanceColor.needsUpdate = true; }
+  if (ci) { cubeMesh.instanceMatrix.needsUpdate = true; if (cubeMesh.instanceColor) cubeMesh.instanceColor.needsUpdate = true; }
+}
+
+// Коллайдеры тел (создаются один раз, ссылка на vel тела)
+for (const b of bodies) {
+  b.col = { kind:'sphere', pos: b.pos.clone(), r: b.r, vel: b.vel, body: b, owner: null,
+            aabb: { min:new THREE.Vector3(), max:new THREE.Vector3() } };
+  updateSphereAABB(b.col);
+  colliders.push(b.col);
+}
+
+/* ==================== 9. ГЛАВНЫЙ ЦИКЛ ==================== */
+let prevT = performance.now();
+let fpsFrames = 0, fpsTime = 0, fpsShown = 0;
+let adaptTimer = 0, qualityTimer = 0;
+const fpsEl = document.getElementById('fps'), pcEl = document.getElementById('pcount'), qEl = document.getElementById('qname');
+
+function applyQuality(lv) {
+  qLevel = lv;
+  const Q = QUALITY[lv];
+  renderer.setPixelRatio(Math.min(devicePixelRatio, Q.pr));
+  renderer.shadowMap.enabled = Q.shadow > 0;
+  sun.castShadow = Q.shadow > 0;
+  if (Q.shadow > 0) sun.shadow.mapSize.set(Q.shadow, Q.shadow);
+  if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+  waterMat.uniforms.uSizeMul.value = Q.psize;
+  qEl.textContent = Q.name;
+}
+applyQuality(0);
+
+const viewSun = new THREE.Vector3();
+function tick() {
+  requestAnimationFrame(tick);
+  const now = performance.now();
+  const frameDt = Math.min((now - prevT) / 1000, 1 / 20);
+  prevT = now;
+
+  if (locked) {
+    // --- симуляция ---
+    updatePlayer(frameDt);
+    updateCameraVectors();
+    updateHeld(frameDt);
+    updateFaucet(frameDt);
+
+    splashBudget = 3;
+    const sub = q().substeps;
+    const sdt = frameDt / sub;
+    for (let s = 0; s < sub; s++) waterStep(sdt);
+
+    stepBodies(frameDt);
+    cgRebuild();
+
+    // --- графика ---
+    syncWaterGeometry();
+    syncBodiesToScene();
+    sun.target.position.copy(player.pos);
+    sun.position.copy(player.pos).add(_tmpV.set(60, 90, 35));
+
+    wetTimer += frameDt;
+    if (wetTimer > 0.3) { wetTimer = 0; refreshWetTextures(); }
+
+    // HUD + адаптивное качество
+    fpsFrames++; fpsTime += frameDt; adaptTimer += frameDt;
+    if (fpsTime >= 0.5) {
+      fpsShown = Math.round(fpsFrames / fpsTime);
+      fpsFrames = 0; fpsTime = 0;
+      fpsEl.textContent = fpsShown;
+      pcEl.textContent = numActive;
+    }
+    if (adaptTimer > 2) {
+      adaptTimer = 0;
+      if (fpsShown > 0 && fpsShown < 42 && qLevel < QUALITY.length - 1) applyQuality(qLevel + 1);
+      else if (fpsShown > 58 && qLevel > 0) {
+        qualityTimer += 2;
+        if (qualityTimer > 5) { applyQuality(qLevel - 1); qualityTimer = 0; }
+      } else qualityTimer = 0;
+    }
+  } else {
+    updateCameraVectors();
+  }
+
+  // матрицы камеры актуальны для солнца в view-space
+  camera.updateMatrixWorld();
+  camera.matrixWorldInverse.copy(camera.matrixWorld).invert();
+
+  // масштаб точек из проекции (gl_PointSize в физических пикселях)
+  waterMat.uniforms.uPointScale.value =
+    canvas.height / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+  // направление солнца в системе вида — для бликов на воде
+  viewSun.copy(SUN_DIR).transformDirection(camera.matrixWorldInverse);
+  waterMat.uniforms.uLightDir.value.copy(viewSun);
+
+  renderer.render(scene, camera);
+}
+
+camera.position.set(player.pos.x, player.pos.y + player.EYE, player.pos.z);
+refreshWetTextures();
+updateCameraVectors();
+tick();
+</script>
+</body>
+</html>
