@@ -82,16 +82,18 @@ const WORLD_LEN = 400, WORLD_WID = 60;          // размеры карты, м
 const HALF_L = WORLD_LEN / 2, HALF_W = WORLD_WID / 2;
 const GRAV = 9.8;
 const MAX_PARTICLES = 8000;                     // пул частиц
-const H = 0.42, H2 = H * H;                     // радиус влияния SPH
-const P_RADIUS = 0.1;                           // радиус столкновения частицы
-const RHO0 = 8, K_PRESS = 9, K_NEAR = 55;       // параметры двойной релаксации
-const VISC_SIGMA = 0.08, VISC_BETA = 0.02;      // линейная/квадратичная вязкость
+const H = 0.34, H2 = H * H;                     // радиус влияния SPH
+const P_RADIUS = 0.07;                          // радиус столкновения частицы
+const RHO0 = 8, K_PRESS = 7, K_NEAR = 40;       // параметры двойной релаксации
+const VISC_SIGMA = 0.14, VISC_BETA = 0.06;      // вязкость: гасит разлёт частиц друг от друга
 const V_MAX = 22;                               // предел скорости частицы
 
 const QUALITY = [
-  { name:'Высокое', maxP:8000, rate:320, substeps:2, shadow:2048, psize:1.0, pr:1.5 },
-  { name:'Среднее', maxP:5500, rate:230, substeps:1, shadow:1024, psize:1.1, pr:1.25 },
-  { name:'Низкое',  maxP:3200, rate:150, substeps:1, shadow:0,    psize:1.2, pr:1.0 },
+  // rate подобран так, чтобы линейная плотность струи была НИЖЕ плотности покоя SPH:
+  // иначе у «крана» возникает избыточное давление и струя разлетается веером
+  { name:'Высокое', maxP:8000, rate:180, substeps:2, shadow:2048, psize:1.0, pr:1.5 },
+  { name:'Среднее', maxP:5500, rate:130, substeps:1, shadow:1024, psize:1.05, pr:1.25 },
+  { name:'Низкое',  maxP:3200, rate:90,  substeps:1, shadow:0,    psize:1.1, pr:1.0 },
 ];
 let qLevel = 0;
 const q = () => QUALITY[qLevel];
@@ -561,14 +563,15 @@ const prArr = new Float32Array(MAX_PARTICLES), pnArr = new Float32Array(MAX_PART
 // Удар частицы: пена + брызги (с бюджетом на кадр)
 let splashBudget = 0;
 function impact(i, speed) {
-  if (speed > 2.2) {
-    foamA[i] = Math.min(1, foamA[i] + speed * 0.12);
-    if (splashBudget > 0 && speed > 3.5) {
+  if (speed > 3.2) {
+    foamA[i] = Math.min(1, foamA[i] + speed * 0.09);
+    // вторичные брызги — редко и невысоко, чтобы удары не превращались в фейерверк
+    if (splashBudget > 0 && speed > 6.0) {
       splashBudget--;
       const n = spawnWater(px[i], py[i] + 0.03, pz[i],
-        vx[i] * 0.3 + (Math.random() - 0.5) * 2.4,
-        Math.abs(vy[i]) * 0.35 + 1.2 + Math.random() * 1.8,
-        vz[i] * 0.3 + (Math.random() - 0.5) * 2.4, 0.7);
+        vx[i] * 0.25 + (Math.random() - 0.5) * 1.0,
+        Math.abs(vy[i]) * 0.22 + 0.7 + Math.random() * 1.0,
+        vz[i] * 0.25 + (Math.random() - 0.5) * 1.0, 0.6);
       if (n >= 0) foamA[n] = 0.9;
     }
   }
@@ -584,7 +587,8 @@ function spawnWater(x, y, z, svx, svy, svz, sizeMul = 1) {
   px[idx] = x; py[idx] = y; pz[idx] = z;
   vx[idx] = svx; vy[idx] = svy; vz[idx] = svz;
   foamA[idx] = 0.35; restT[idx] = 0;
-  sizeA[idx] = (0.85 + Math.random() * 0.5) * sizeMul;
+  // визуальный диаметр капли ~ 0.16-0.24 м (соизмерим с радиусом столкновения)
+  sizeA[idx] = (0.8 + Math.random() * 0.4) * 0.2 * sizeMul;
   return idx;
 }
 
@@ -643,14 +647,14 @@ function collideParticleBox(i, c) {
   if (c.vel) { bvx = c.vel.x; bvy = c.vel.y; bvz = c.vel.z; }
   const vn = (vx[i] - bvx) * wnx + (vy[i] - bvy) * wny + (vz[i] - bvz) * wnz;
   if (vn < 0) {
-    const jn = -vn * 1.25;
+    const jn = -vn * 1.05;
     vx[i] += wnx * jn; vy[i] += wny * jn; vz[i] += wnz * jn;
     impact(i, -vn);
-    // вода толкает тело-владелец (ёмкость)
+    // вода мягко толкает тело-владелец (ёмкость) — без резких отскоков
     if (c.owner) {
-      c.owner.pushed.x -= wnx * vn * 6;
-      c.owner.pushed.y -= wny * vn * 6;
-      c.owner.pushed.z -= wnz * vn * 6;
+      c.owner.pushed.x -= wnx * vn * 2.5;
+      c.owner.pushed.y -= wny * vn * 2.5;
+      c.owner.pushed.z -= wnz * vn * 2.5;
     }
   }
 }
@@ -668,13 +672,13 @@ function collideParticleSphere(i, c) {
   if (c.vel) { bvx = c.vel.x; bvy = c.vel.y; bvz = c.vel.z; }
   const vn = (vx[i] - bvx) * nx + (vy[i] - bvy) * ny + (vz[i] - bvz) * nz;
   if (vn < 0) {
-    const jn = -vn * 1.3;
+    const jn = -vn * 1.05;
     vx[i] += nx * jn; vy[i] += ny * jn; vz[i] += nz * jn;
     impact(i, -vn);
-    // ответный импульс телу: вода давит и раскачивает объекты
+    // лёгкий ответный импульс телу: вода давит, но не отбрасывает объекты
     if (c.body) {
       const b = c.body;
-      const push = -vn * 60 / b.mass;
+      const push = -vn * 8 / b.mass;
       b.vel.x += nx * push; b.vel.y += ny * push; b.vel.z += nz * push;
     }
   }
@@ -747,7 +751,7 @@ function waterStep(dt) {
   }
 
   // 6) двойная релаксация: избыток давления раздвигает, недостаток стягивает (натяжение)
-  const maxD = 0.06;
+  const maxD = 0.03;   // мягкий кламп перемещения — частицы не «выстреливают» друг от друга
   for (let p = 0; p < numPairs; p++) {
     const i = pairI[p], j = pairJ[p];
     const dx = px[j] - px[i], dy = py[j] - py[i], dz = pz[j] - pz[i];
@@ -768,8 +772,8 @@ function waterStep(dt) {
     if (py[i] < P_RADIUS) {
       const sp = -vy[i];
       py[i] = P_RADIUS;
-      if (vy[i] < 0) { impact(i, sp); vy[i] = -vy[i] * 0.22; }   // всплеск о землю
-      vx[i] *= 0.965; vz[i] *= 0.965;                            // трение → растекается лужей
+      if (vy[i] < 0) { impact(i, sp); vy[i] = -vy[i] * 0.1; }    // всплеск о землю (слабый отскок)
+      vx[i] *= 0.93; vz[i] *= 0.93;                              // трение → растекается лужей
     }
     if (px[i] < -HALF_L + 0.2) { px[i] = -HALF_L + 0.2; vx[i] *= -0.3; }
     if (px[i] >  HALF_L - 0.2) { px[i] =  HALF_L - 0.2; vx[i] *= -0.3; }
@@ -826,7 +830,7 @@ const waterMat = new THREE.ShaderMaterial({
       vec4 mv = modelViewMatrix * vec4(position, 1.0);
       vDepth = -mv.z;
       vFoam = aFoam;
-      gl_PointSize = clamp(aSize * uSizeMul * uPointScale / max(0.15, vDepth), 1.0, 90.0);
+      gl_PointSize = clamp(aSize * uSizeMul * uPointScale / max(0.15, vDepth), 1.0, 60.0);
       gl_Position = projectionMatrix * mv;
     }`,
   fragmentShader: `
@@ -876,6 +880,16 @@ const player = {
   yaw: Math.PI, pitch: -0.05,
   onGround: true, R: 0.35, EYE: 1.7,
 };
+
+// Тело игрока как два сферических коллайдера (ноги и грудь):
+// вода разбивается об игрока, при ходьбе по воде брызги летят вокруг
+const playerCols = [];
+for (const [ry, r] of [[0.45, 0.4], [1.15, 0.4]]) {
+  const pc = { kind:'sphere', pos:new THREE.Vector3(), r, vel: player.vel, body: null, owner: null,
+               aabb: { min:new THREE.Vector3(), max:new THREE.Vector3() } };
+  playerCols.push(pc);
+  colliders.push(pc);
+}
 
 const keys = {};
 let pouring = false, grabHeld = false;
@@ -930,13 +944,14 @@ function updateFaucet(dt) {
   muzzle.y -= 0.18;
   while (emitAcc >= 1) {
     emitAcc--;
+    // плотная узкая струя: минимум джиттера позиции и разброса скорости
     spawnWater(
-      muzzle.x + (Math.random() - 0.5) * 0.05,
-      muzzle.y + (Math.random() - 0.5) * 0.05,
-      muzzle.z + (Math.random() - 0.5) * 0.05,
-      camDir.x * 5.5 + (Math.random() - 0.5) * 0.7,
-      camDir.y * 5.5,
-      camDir.z * 5.5 + (Math.random() - 0.5) * 0.7);
+      muzzle.x + (Math.random() - 0.5) * 0.02,
+      muzzle.y + (Math.random() - 0.5) * 0.02,
+      muzzle.z + (Math.random() - 0.5) * 0.02,
+      camDir.x * 6.0 + (Math.random() - 0.5) * 0.12,
+      camDir.y * 6.0,
+      camDir.z * 6.0 + (Math.random() - 0.5) * 0.12);
   }
 }
 
@@ -1076,6 +1091,12 @@ function updatePlayer(dt) {
 
   player.pos.x = Math.max(-HALF_L + 1, Math.min(HALF_L - 1, player.pos.x));
   player.pos.z = Math.max(-HALF_W + 1, Math.min(HALF_W - 1, player.pos.z));
+
+  // коллайдеры тела следуют за игроком
+  playerCols[0].pos.set(player.pos.x, player.pos.y + 0.45, player.pos.z);
+  playerCols[1].pos.set(player.pos.x, player.pos.y + 1.15, player.pos.z);
+  for (const pc of playerCols) updateSphereAABB(pc);
+
   camera.position.set(player.pos.x, player.pos.y + player.EYE, player.pos.z);
 }
 
